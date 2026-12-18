@@ -90,6 +90,7 @@ todolist-main/
 ### 1. Install Dependencies
 From the project root:
 ```bash
+npm install
 npm run install:all
 ```
 
@@ -110,8 +111,8 @@ Edit `server/.env`:
 | `JWT_SECRET` | Yes (prod) | Ephemeral in dev | Secret key used to sign JWT tokens (never commit real secrets) |
 | `JWT_EXPIRES_IN` | No | `7d` | JWT expiration duration |
 | `AI_PROVIDER` | No | `mock` | `mock`, `openai`, or `gemini` |
-| `AI_API_KEY` | No | `""` | API key for OpenAI/Gemini (when empty, Mock AI is used) |
-| `AI_MODEL` | No | `gpt-4o-mini` | Model name for the chosen AI provider |
+| `AI_API_KEY` | No | `""` | API key for OpenAI/Gemini (when empty, Mock AI is used) |   
+| `AI_MODEL` | No | `gpt-4o-mini` | Model name for the chosen AI provider |           
 | `AI_BASE_URL` | No | `https://api.openai.com/v1` | Base URL for OpenAI-compatible providers |
 
 Optionally create `client/.env` from `client/.env.example` if deploying the frontend separately from the Vite dev proxy.
@@ -142,26 +143,93 @@ npm run build
 
 ---
 
+## Database Schema & Relationships
+
+The application uses **MongoDB** with **Mongoose** (`server/src/models/`). Each `Task` document belongs to a single `User` via an indexed `ObjectId` reference (`1:N` relationship), and stores actionable `subtasks` as embedded subdocuments.
+
+```text
+User (1) ──────< Task (N)
+                    └── subtasks: [Subtask] (embedded)
+```
+
+### `User` Collection (`server/src/models/User.js`)
+| Field | Type | Constraints / Default | Notes |
+| --- | --- | --- | --- |
+| `_id` | `ObjectId` | Auto-generated | Primary key |
+| `name` | `String` | Required, trimmed, 2–80 chars | Display name |
+| `email` | `String` | Required, unique, lowercase, valid email | Used for login |
+| `password` | `String` | Required, min 6 chars, `select: false` | Hashed with `bcryptjs` (salt rounds: 10) |
+| `createdAt` / `updatedAt` | `Date` | Auto-managed (`timestamps: true`) | Audit timestamps |
+
+### `Task` Collection (`server/src/models/Task.js`)
+| Field | Type | Constraints / Default | Notes |
+| --- | --- | --- | --- |
+| `_id` | `ObjectId` | Auto-generated | Primary key |
+| `user` | `ObjectId` | Required, `ref: 'User'`, indexed | Owner ID (enforces user isolation) |
+| `title` | `String` | Required, trimmed, 1–200 chars | Task title |
+| `description` | `String` | Trimmed, max 2000 chars, default `""` | Optional / AI-generated description |
+| `priority` | `String` | Enum `low`, `medium`, `high`, `urgent`; default `medium` | Task urgency |
+| `status` | `String` | Enum `todo`, `in_progress`, `completed`; default `todo` | Workflow state |
+| `category` | `String` | Trimmed, max 50 chars, default `"General"` | Task grouping tag |
+| `deadline` | `Date \| null` | Default `null` | Optional due date |
+| `subtasks` | `[Subtask]` | Default `[]` | Array of `{ _id, title (1–200), completed (bool) }` |
+| `aiGenerated` | `Boolean` | Default `false` | Tracks whether AI assisted content |
+| `aiSuggestions` | `[String]` | Default `[]` | Optional AI notes |
+| `completedAt` | `Date \| null` | Auto-synced on `status` change | Timestamp when marked `completed` |
+| `createdAt` / `updatedAt` | `Date` | Auto-managed (`timestamps: true`) | Audit timestamps |
+
+**Indexes on `Task`**: `{ user: 1, status: 1 }`, `{ user: 1, priority: 1 }`, `{ user: 1, deadline: 1 }`, `{ user: 1, category: 1 }`.
+
+---
+
 ## API Reference
 
+All protected endpoints require the header:
+```http
+Authorization: Bearer <jwt_token>
+```
+
+Error responses follow a consistent JSON shape:
+```json
+{
+  "success": false,
+  "message": "Invalid request data",
+  "details": [{ "field": "title", "message": "Task title is required" }]
+}
+```
+
+### Health (`/api/health`)
+- `GET /api/health` — Returns API status and active AI provider (`mock`, `openai`, or `gemini`).
+
 ### Auth (`/api/auth`)
-- `POST /api/auth/register` — Register a new user (`name`, `email`, `password`)
-- `POST /api/auth/login` — Authenticate and receive a JWT
-- `GET /api/auth/me` — Fetch the authenticated user profile (protected)
+- `POST /api/auth/register` — Register a new user (`{ name, email, password }`) → `201` `{ user, token }`
+- `POST /api/auth/login` — Authenticate (`{ email, password }`) → `200` `{ user, token }`
+- `GET /api/auth/me` — Fetch the authenticated user profile (protected) → `200` `{ user }`
 
 ### Tasks (`/api/tasks`, all protected)
-- `GET /api/tasks` — List tasks with optional `search`, `status`, `priority`, `category`, `overdue`, `sortBy`, `sortOrder`
-- `GET /api/tasks/stats` — Get aggregated counts, completion rate, overdue/due-soon counts, and category breakdown
-- `POST /api/tasks` — Create a new task
-- `GET /api/tasks/:id` — Get a single task owned by the current user
-- `PATCH /api/tasks/:id` — Update task fields or subtasks
-- `PATCH /api/tasks/:id/subtasks/:subtaskId/toggle` — Toggle completion state of a subtask
-- `DELETE /api/tasks/:id` — Delete a task
+- `GET /api/tasks` — List user tasks. Query params: `search`, `status` (`all|todo|in_progress|completed`), `priority` (`all|low|medium|high|urgent`), `category`, `overdue` (`true|false`), `sortBy` (`createdAt|deadline|priority|title|status`), `sortOrder` (`asc|desc`).
+- `GET /api/tasks/stats` — Get aggregated counts (`total`, `completed`, `inProgress`, `todo`, `overdue`, `dueSoon`, `completionRate`, `byStatus`, `byPriority`, `categories`).
+- `POST /api/tasks` — Create a new task (`{ title, description?, priority?, status?, category?, deadline?, subtasks? }`) → `201`.
+- `GET /api/tasks/:id` — Get a single task owned by the current user → `200` (or `404` if missing/unowned).
+- `PATCH /api/tasks/:id` (and `PUT /api/tasks/:id`) — Update task fields or subtasks → `200`.
+- `PATCH /api/tasks/:id/subtasks/:subtaskId/toggle` — Toggle completion state of a subtask → `200`.
+- `DELETE /api/tasks/:id` — Delete a task owned by the current user → `200`.
 
 ### AI Assistance (`/api/ai`, all protected)
-- `POST /api/ai/generate-description` — Generate a task description + suggested category/priority
-- `POST /api/ai/breakdown` — Break a task into actionable step-by-step subtasks
-- `GET /api/ai/insights` — Generate productivity insights from the user's current tasks
+- `POST /api/ai/generate-description` — Body `{ title, category?, priority?, context? }` → returns `{ description, suggestedCategory, suggestedPriority, estimatedMinutes, provider, isMock }`.
+- `POST /api/ai/breakdown` — Body `{ title, description?, category? }` → returns `{ steps: [{ title, completed }], tips, provider, isMock }`.
+- `GET /api/ai/insights` — Analyzes the authenticated user's tasks → returns `{ summary, suggestions, focusTaskId, provider, isMock }`.
+
+---
+
+## AI Tools & External APIs Used
+
+- **External AI Provider Support (`server/src/services/aiService.js`)**:
+  - **OpenAI Chat Completions API** (`AI_PROVIDER=openai`, configurable `AI_BASE_URL` and `AI_MODEL` such as `gpt-4o-mini`) via Node's native `fetch` with `AbortController` timeouts and structured JSON responses.
+  - **Google Gemini REST API** (`AI_PROVIDER=gemini`, e.g., `gemini-2.0-flash`) via `generativelanguage.googleapis.com`.
+- **Documented Mock AI Service (`AI_PROVIDER=mock` or unset `AI_API_KEY`)**:
+  - When no external API key is supplied, the backend runs a deterministic, domain-aware Mock AI Service that infers categories/priorities from task keywords, generates structured descriptions and actionable step-by-step subtasks, and evaluates overdue/upcoming deadlines to produce dashboard coaching insights.
+- **UI Icons & Fonts**: Lucide React (`lucide-react`) for vector icons and Google Fonts (`Inter`).
 
 ---
 
